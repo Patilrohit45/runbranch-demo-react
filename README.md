@@ -1,6 +1,6 @@
 # Runbranch Demo React App
 
-A lightweight React + Vite task board built to test **Runbranch** end-to-end: browse code inline, run AI tasks on a safe working branch, review diffs, push to GitHub, and preview live on mobile.
+A lightweight React + Vite Pomodoro Focus Timer built to test **Runbranch** end-to-end: browse code inline, run AI tasks on a safe working branch, review diffs, push to GitHub, and preview live on mobile.
 
 ## Run Locally (Mac + iPhone Live Preview)
 
