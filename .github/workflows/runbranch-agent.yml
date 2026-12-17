@@ -1,4 +1,4 @@
-# runbranch-agent-v12
+# runbranch-agent-v13
 name: Runbranch Code Agent
 on:
   workflow_dispatch:
@@ -91,6 +91,7 @@ jobs:
           VERIFY_CMD: ${{ inputs.verify_cmd }}
           GH_TOKEN_B64: ${{ inputs.gh_token_b64 }}
         run: |
+          set +e
           set -uo pipefail
           export CI=true
           export NONINTERACTIVE=1
@@ -113,9 +114,6 @@ jobs:
               export CLAUDE_CODE_OAUTH_TOKEN="$AGENT_API_KEY"
             else
               export "${API_KEY_ENV}=${AGENT_API_KEY}"
-            fi
-            if [ "$API_KEY_ENV" = "GEMINI_API_KEY" ]; then
-              export GOOGLE_API_KEY="$AGENT_API_KEY"
             fi
           fi
           GH_PUSH_TOKEN=""
@@ -144,13 +142,13 @@ jobs:
           fi
 
           echo "Running $AGENT_NAME on branch ${{ github.ref_name }}..."
-          bash -c "$RUN_CMD" > /tmp/rb-agent.log 2>&1
-          AGENT_EXIT=$?
+          AGENT_EXIT=0
+          bash -c "$RUN_CMD" > /tmp/rb-agent.log 2>&1 || AGENT_EXIT=$?
           echo "<<<RB_AGENT_OUTPUT_START>>>"
-          tail -n 120 /tmp/rb-agent.log
+          tail -n 120 /tmp/rb-agent.log || true
           echo "<<<RB_AGENT_OUTPUT_END>>>"
           if [ "$AGENT_EXIT" -ne 0 ]; then
-            LAST_ERR=$(grep -v '^$' /tmp/rb-agent.log | tail -n 3 | tr '\r\n' ' ' || true)
+            LAST_ERR=$(grep -v '^$' /tmp/rb-agent.log | tail -n 5 | tr '\r\n' ' ' || true)
             echo "AGENT_ERROR: $AGENT_NAME exited ($AGENT_EXIT): $LAST_ERR"
             exit "$AGENT_EXIT"
           fi
