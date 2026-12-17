@@ -1,4 +1,4 @@
-# runbranch-agent-v5
+# runbranch-agent-v6
 name: Runbranch Code Agent
 on:
   workflow_dispatch:
@@ -187,13 +187,14 @@ jobs:
           PUSH_EXIT=$?
           if [ "$PUSH_EXIT" -ne 0 ] && [ -n "${GH_PUSH_TOKEN:-}" ]; then
             echo "Default GITHUB_TOKEN push denied; retrying with authenticated Runbranch token..."
-            PUSH_OUT=$(git push "https://x-access-token:${GH_PUSH_TOKEN}@github.com/${{ github.repository }}.git" "HEAD:${{ github.ref_name }}" 2>&1)
+            git config --local --unset-all http.https://github.com/.extraheader 2>/dev/null || true
+            PUSH_OUT=$(git -c http.https://github.com/.extraheader= push "https://x-access-token:${GH_PUSH_TOKEN}@github.com/${{ github.repository }}.git" "HEAD:${{ github.ref_name }}" 2>&1)
             PUSH_EXIT=$?
           fi
           echo "$PUSH_OUT"
           if [ "$PUSH_EXIT" -ne 0 ]; then
             PUSH_ERR=$(printf '%s' "$PUSH_OUT" | tr '\r\n' ' ' | cut -c1-200)
-            echo "AGENT_ERROR: git push failed ($PUSH_ERR). Reconnect GitHub in Settings with repo + workflow access."
+            echo "AGENT_ERROR: git push failed ($PUSH_ERR)."
             exit 1
           fi
           echo "Committed & pushed successfully."
