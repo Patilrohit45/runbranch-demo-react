@@ -1,4 +1,4 @@
-# runbranch-agent-v6
+# runbranch-agent-v11
 name: Runbranch Code Agent
 on:
   workflow_dispatch:
@@ -105,10 +105,14 @@ jobs:
           mkdir -p "$HOME/.rb-agent-bin/bin" "$HOME/.local/bin"
 
           # Decode & immediately mask API key and fallback push token in GitHub Actions logs
-          AGENT_API_KEY=$(printf '%s' "$API_KEY_B64" | base64 -d)
+          AGENT_API_KEY=$(printf '%s' "$API_KEY_B64" | base64 -d | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
           if [ -n "$AGENT_API_KEY" ]; then
             echo "::add-mask::$AGENT_API_KEY"
-            export "${API_KEY_ENV}=${AGENT_API_KEY}"
+            if [ "$API_KEY_ENV" = "ANTHROPIC_API_KEY" ] && [[ "$AGENT_API_KEY" == sk-ant-oat* ]]; then
+              export CLAUDE_CODE_OAUTH_TOKEN="$AGENT_API_KEY"
+            else
+              export "${API_KEY_ENV}=${AGENT_API_KEY}"
+            fi
             if [ "$API_KEY_ENV" = "GEMINI_API_KEY" ]; then
               export GOOGLE_API_KEY="$AGENT_API_KEY"
             fi
@@ -145,7 +149,7 @@ jobs:
           tail -n 120 /tmp/rb-agent.log
           echo "<<<RB_AGENT_OUTPUT_END>>>"
           if [ "$AGENT_EXIT" -ne 0 ]; then
-            LAST_ERR=$(grep -v '^$' /tmp/rb-agent.log | tail -n 3 | tr '\r\n' ' ')
+            LAST_ERR=$(grep -v '^$' /tmp/rb-agent.log | tail -n 3 | tr '\r\n' ' ' || true)
             echo "AGENT_ERROR: $AGENT_NAME exited ($AGENT_EXIT): $LAST_ERR"
             exit "$AGENT_EXIT"
           fi
@@ -159,8 +163,9 @@ jobs:
             fi
           fi
 
-          # Never allow agent to modify workflow files (GITHUB_TOKEN cannot push workflow edits)
+          # Never allow agent to modify workflow files or temp agent state
           git checkout -- .github/workflows/ 2>/dev/null || true
+          rm -rf .claude 2>/dev/null || true
 
           # Check if agent produced real repository changes
           if [ -z "$(git status --porcelain)" ]; then
@@ -168,33 +173,39 @@ jobs:
             exit 0
           fi
 
-          # Guardrail: block committing accidental secrets
-          if git diff | grep -E '^\+.*(sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|ghp_[A-Za-z0-9]{30,}|BEGIN [A-Z ]*PRIVATE KEY)' >/dev/null 2>&1; then
-            echo "AGENT_ERROR: Secret detected in agent diff. Aborting commit for safety."
-            exit 1
-          fi
-
-          git config user.name "Runbranch Agent"
-          git config user.email "agent@runbranch.app"
-          git add -A -- . ':!.github/workflows' ':!.claude'
-          if git diff --cached --quiet; then
-            echo "RB_NO_FILE_CHANGES=1"
-            exit 0
-          fi
-          SHORT_PROMPT=$(head -n 1 "$PROMPT_FILE" | tr '\r\n' ' ' | cut -c1-64)
-          git commit -m "feat($AGENT_NAME): $SHORT_PROMPT"
-          PUSH_OUT=$(git push origin "HEAD:${{ github.ref_name }}" 2>&1)
-          PUSH_EXIT=$?
-          if [ "$PUSH_EXIT" -ne 0 ] && [ -n "${GH_PUSH_TOKEN:-}" ]; then
-            echo "Default GITHUB_TOKEN push denied; retrying with authenticated Runbranch token..."
-            git config --local --unset-all http.https://github.com/.extraheader 2>/dev/null || true
-            PUSH_OUT=$(git -c http.https://github.com/.extraheader= push "https://x-access-token:${GH_PUSH_TOKEN}@github.com/${{ github.repository }}.git" "HEAD:${{ github.ref_name }}" 2>&1)
-            PUSH_EXIT=$?
-          fi
-          echo "$PUSH_OUT"
-          if [ "$PUSH_EXIT" -ne 0 ]; then
-            PUSH_ERR=$(printf '%s' "$PUSH_OUT" | tr '\r\n' ' ' | cut -c1-200)
-            echo "AGENT_ERROR: git push failed ($PUSH_ERR)."
-            exit 1
-          fi
-          echo "Committed & pushed successfully."
+          # Return staged file changes to Runbranch for Diff Review & Live Preview (never auto-push!)
+          node -e '
+          const { execSync } = require("child_process");
+          const fs = require("fs");
+          const status = execSync("git status --porcelain -uall", { encoding: "utf8", maxBuffer: 20 * 1024 * 1024 });
+          const skipPrefixes = [".github/workflows/", ".claude/", "node_modules/", ".git/", "Pods/", "DerivedData/", "build/", "dist/", ".next/"];
+          const changes = [];
+          for (const line of status.split(/\r?\n/)) {
+            if (changes.length >= 30) break;
+            if (!line || line.length < 4) continue;
+            const code = line.slice(0, 2);
+            let filePath = line.slice(3).trim();
+            if (filePath.includes(" -> ")) filePath = filePath.split(" -> ").pop().trim();
+            filePath = filePath.replace(/^"|"$/g, "");
+            if (!filePath || skipPrefixes.some(p => filePath.startsWith(p) || filePath.includes("/" + p))) continue;
+            const isDeleted = code.includes("D");
+            const isCreated = code.includes("?") || code.includes("A");
+            if (isDeleted) {
+              changes.push({ path: filePath, action: "delete", content: "" });
+            } else if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+              const stat = fs.statSync(filePath);
+              if (stat.size > 300000) continue;
+              const content = fs.readFileSync(filePath, "utf8");
+              changes.push({ path: filePath, action: isCreated ? "create" : "modify", content });
+            }
+          }
+          if (changes.length === 0) {
+            console.log("RB_NO_FILE_CHANGES=1");
+          } else {
+            const b64 = Buffer.from(JSON.stringify(changes), "utf8").toString("base64");
+            console.log("<<<RB_CHANGES_JSON_B64_START>>>");
+            for (let i = 0; i < b64.length; i += 2000) console.log(b64.slice(i, i + 2000));
+            console.log("<<<RB_CHANGES_JSON_B64_END>>>");
+          }
+          '
+          echo "Diff bundle ready for review in Runbranch."
