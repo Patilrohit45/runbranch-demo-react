@@ -53,7 +53,7 @@ export default function App() {
         <header className="header">
           <div>
             <span className="badge">RUNBRANCH POMODORO</span>
-            <h1>Focus Timer</h1>
+            <h1>Task Board</h1>
           </div>
           <div className="stat">
             <strong>{completedSessions}</strong>
