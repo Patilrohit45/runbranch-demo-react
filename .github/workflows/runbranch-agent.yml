@@ -1,4 +1,4 @@
-# runbranch-agent-v11
+# runbranch-agent-v12
 name: Runbranch Code Agent
 on:
   workflow_dispatch:
@@ -97,6 +97,7 @@ jobs:
           export DISABLE_AUTOUPDATER=1
           export DISABLE_TELEMETRY=1
           export CLAUDE_CODE_EFFORT_LEVEL=medium
+          export GEMINI_CLI_TRUST_WORKSPACE=true
           export npm_config_prefix="$HOME/.rb-agent-bin"
           export npm_config_audit=false
           export npm_config_fund=false
