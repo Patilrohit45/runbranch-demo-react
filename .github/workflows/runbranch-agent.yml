@@ -1,4 +1,4 @@
-# runbranch-agent-v13
+# runbranch-agent-v14
 name: Runbranch Code Agent
 on:
   workflow_dispatch:
@@ -79,7 +79,7 @@ jobs:
           restore-keys: |
             rb-agent-bin-v3-${{ runner.os }}-
 
-      - name: Run Code Agent & Push Changes
+      - name: Run Code Agent
         env:
           AGENT_NAME: ${{ inputs.agent_name }}
           INSTALL_CMD: ${{ inputs.install_cmd }}
@@ -143,11 +143,14 @@ jobs:
 
           echo "Running $AGENT_NAME on branch ${{ github.ref_name }}..."
           AGENT_EXIT=0
-          bash -c "$RUN_CMD" > /tmp/rb-agent.log 2>&1 || AGENT_EXIT=$?
+          timeout --signal=TERM --kill-after=15 300 bash -c "$RUN_CMD" > /tmp/rb-agent.log 2>&1 || AGENT_EXIT=$?
           echo "<<<RB_AGENT_OUTPUT_START>>>"
           tail -n 120 /tmp/rb-agent.log || true
           echo "<<<RB_AGENT_OUTPUT_END>>>"
-          if [ "$AGENT_EXIT" -ne 0 ]; then
+          if [ "$AGENT_EXIT" -eq 124 ]; then
+            echo "AGENT_ERROR: $AGENT_NAME timed out after 5 minutes. Try a more specific prompt."
+            exit 124
+          elif [ "$AGENT_EXIT" -ne 0 ]; then
             LAST_ERR=$(grep -v '^$' /tmp/rb-agent.log | tail -n 5 | tr '\r\n' ' ' || true)
             echo "AGENT_ERROR: $AGENT_NAME exited ($AGENT_EXIT): $LAST_ERR"
             exit "$AGENT_EXIT"
