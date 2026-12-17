@@ -1,0 +1,199 @@
+# runbranch-agent-v5
+name: Runbranch Code Agent
+on:
+  workflow_dispatch:
+    inputs:
+      agent_name:
+        description: 'Code Agent display name'
+        required: true
+      install_cmd:
+        description: 'CLI install command'
+        required: true
+      run_cmd:
+        description: 'Headless run command using $PROMPT_FILE'
+        required: true
+      api_key_env:
+        description: 'Environment variable name for API key'
+        required: true
+      api_key_b64:
+        description: 'Base64 API key (masked immediately)'
+        required: true
+      prompt_b64:
+        description: 'Base64 task prompt'
+        required: true
+      model:
+        description: 'Optional model ID'
+        required: false
+        default: ''
+      verify_cmd:
+        description: 'Optional build/test command'
+        required: false
+        default: ''
+      gh_token_b64:
+        description: 'Optional masked fallback push token'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: runbranch-agent-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  code-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Guard Protected Branches
+        run: |
+          BRANCH="${{ github.ref_name }}"
+          if [ "$BRANCH" = "main" ] || [ "$BRANCH" = "master" ] || [ "$BRANCH" = "production" ]; then
+            echo "AGENT_ERROR: Refusing to run Code Agent directly on protected branch '$BRANCH'."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Python (only for Python agents)
+        if: ${{ contains(inputs.install_cmd, 'pip') || contains(inputs.install_cmd, 'python') }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache Installed Agent CLI
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rb-agent-bin
+            ~/.npm
+            ~/.local
+          key: rb-agent-bin-v3-${{ runner.os }}-${{ inputs.agent_name }}
+          restore-keys: |
+            rb-agent-bin-v3-${{ runner.os }}-
+
+      - name: Run Code Agent & Push Changes
+        env:
+          AGENT_NAME: ${{ inputs.agent_name }}
+          INSTALL_CMD: ${{ inputs.install_cmd }}
+          RUN_CMD: ${{ inputs.run_cmd }}
+          API_KEY_ENV: ${{ inputs.api_key_env }}
+          API_KEY_B64: ${{ inputs.api_key_b64 }}
+          PROMPT_B64: ${{ inputs.prompt_b64 }}
+          MODEL: ${{ inputs.model }}
+          VERIFY_CMD: ${{ inputs.verify_cmd }}
+          GH_TOKEN_B64: ${{ inputs.gh_token_b64 }}
+        run: |
+          set -uo pipefail
+          export CI=true
+          export NONINTERACTIVE=1
+          export DISABLE_AUTOUPDATER=1
+          export DISABLE_TELEMETRY=1
+          export CLAUDE_CODE_EFFORT_LEVEL=medium
+          export npm_config_prefix="$HOME/.rb-agent-bin"
+          export npm_config_audit=false
+          export npm_config_fund=false
+          export PIP_USER=1
+          export PATH="$HOME/.rb-agent-bin/bin:$HOME/.local/bin:$PATH"
+          mkdir -p "$HOME/.rb-agent-bin/bin" "$HOME/.local/bin"
+
+          # Decode & immediately mask API key and fallback push token in GitHub Actions logs
+          AGENT_API_KEY=$(printf '%s' "$API_KEY_B64" | base64 -d)
+          if [ -n "$AGENT_API_KEY" ]; then
+            echo "::add-mask::$AGENT_API_KEY"
+            export "${API_KEY_ENV}=${AGENT_API_KEY}"
+            if [ "$API_KEY_ENV" = "GEMINI_API_KEY" ]; then
+              export GOOGLE_API_KEY="$AGENT_API_KEY"
+            fi
+          fi
+          GH_PUSH_TOKEN=""
+          if [ -n "${GH_TOKEN_B64:-}" ]; then
+            GH_PUSH_TOKEN=$(printf '%s' "$GH_TOKEN_B64" | base64 -d)
+            if [ -n "$GH_PUSH_TOKEN" ]; then
+              echo "::add-mask::$GH_PUSH_TOKEN"
+            fi
+          fi
+
+          export PROMPT_FILE="/tmp/rb-prompt.txt"
+          printf '%s' "$PROMPT_B64" | base64 -d > "$PROMPT_FILE"
+
+          AGENT_BIN=$(printf '%s' "$RUN_CMD" | awk '{print $1}')
+          if [ -n "$AGENT_BIN" ] && command -v "$AGENT_BIN" >/dev/null 2>&1; then
+            echo "Using cached $AGENT_NAME ($AGENT_BIN) — skipped install!"
+          else
+            echo "Installing $AGENT_NAME (will be cached for future runs)..."
+            if ! bash -c "$INSTALL_CMD" > /tmp/rb-install.log 2>&1; then
+              LAST_ERR=$(grep -viE '^(npm notice|npm warn)' /tmp/rb-install.log | tail -n 3 | tr '\r\n' ' ')
+              echo "AGENT_ERROR: Install failed: $LAST_ERR"
+              cat /tmp/rb-install.log
+              exit 1
+            fi
+            hash -r
+          fi
+
+          echo "Running $AGENT_NAME on branch ${{ github.ref_name }}..."
+          bash -c "$RUN_CMD" > /tmp/rb-agent.log 2>&1
+          AGENT_EXIT=$?
+          echo "<<<RB_AGENT_OUTPUT_START>>>"
+          tail -n 120 /tmp/rb-agent.log
+          echo "<<<RB_AGENT_OUTPUT_END>>>"
+          if [ "$AGENT_EXIT" -ne 0 ]; then
+            LAST_ERR=$(grep -v '^$' /tmp/rb-agent.log | tail -n 3 | tr '\r\n' ' ')
+            echo "AGENT_ERROR: $AGENT_NAME exited ($AGENT_EXIT): $LAST_ERR"
+            exit "$AGENT_EXIT"
+          fi
+
+          # Optional build/test verification
+          if [ -n "$VERIFY_CMD" ]; then
+            echo "Running verification: $VERIFY_CMD"
+            if ! bash -c "$VERIFY_CMD"; then
+              echo "AGENT_ERROR: Verification command failed: $VERIFY_CMD"
+              exit 1
+            fi
+          fi
+
+          # Never allow agent to modify workflow files (GITHUB_TOKEN cannot push workflow edits)
+          git checkout -- .github/workflows/ 2>/dev/null || true
+
+          # Check if agent produced real repository changes
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "RB_NO_FILE_CHANGES=1"
+            exit 0
+          fi
+
+          # Guardrail: block committing accidental secrets
+          if git diff | grep -E '^\+.*(sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|ghp_[A-Za-z0-9]{30,}|BEGIN [A-Z ]*PRIVATE KEY)' >/dev/null 2>&1; then
+            echo "AGENT_ERROR: Secret detected in agent diff. Aborting commit for safety."
+            exit 1
+          fi
+
+          git config user.name "Runbranch Agent"
+          git config user.email "agent@runbranch.app"
+          git add -A -- . ':!.github/workflows' ':!.claude'
+          if git diff --cached --quiet; then
+            echo "RB_NO_FILE_CHANGES=1"
+            exit 0
+          fi
+          SHORT_PROMPT=$(head -n 1 "$PROMPT_FILE" | tr '\r\n' ' ' | cut -c1-64)
+          git commit -m "feat($AGENT_NAME): $SHORT_PROMPT"
+          PUSH_OUT=$(git push origin "HEAD:${{ github.ref_name }}" 2>&1)
+          PUSH_EXIT=$?
+          if [ "$PUSH_EXIT" -ne 0 ] && [ -n "${GH_PUSH_TOKEN:-}" ]; then
+            echo "Default GITHUB_TOKEN push denied; retrying with authenticated Runbranch token..."
+            PUSH_OUT=$(git push "https://x-access-token:${GH_PUSH_TOKEN}@github.com/${{ github.repository }}.git" "HEAD:${{ github.ref_name }}" 2>&1)
+            PUSH_EXIT=$?
+          fi
+          echo "$PUSH_OUT"
+          if [ "$PUSH_EXIT" -ne 0 ]; then
+            PUSH_ERR=$(printf '%s' "$PUSH_OUT" | tr '\r\n' ' ' | cut -c1-200)
+            echo "AGENT_ERROR: git push failed ($PUSH_ERR). Reconnect GitHub in Settings with repo + workflow access."
+            exit 1
+          fi
+          echo "Committed & pushed successfully."
